@@ -1,0 +1,182 @@
+name: Windows 0.2 Preview cloud smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - cpx-windows-02-cloud-check
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: windows-2022
+            label: Windows Server 2022 x64
+          - image: windows-2025
+            label: Windows Server 2025 x64
+          - image: windows-11-arm
+            label: Windows 11 ARM64 (emulated x64 app)
+
+    steps:
+      - name: Download and verify the exact public release ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'cpx-release'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          $zip = Join-Path $work 'release.zip'
+          $url = 'https://github.com/wocaishipc-glitch/CPX2-Music-Core/releases/download/windows-v0.2-preview/CPX2-Music-Core-Windows-x64-0.2-preview.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 90 -MaximumRetryCount 2
+          $expected = '96540fc8346a6e59cc5c071a6fc5cb3d96a035733409070b80f26b32e45c44a9'
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Unexpected ZIP digest: $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $work
+          $package = Join-Path $work 'CPX2 Music Core Windows x64'
+          $app = Get-Item -LiteralPath (Join-Path $package 'CPX2 Music Core.exe')
+          if ($app.VersionInfo.ProductVersion -ne '0.2.0 preview') {
+            throw "Unexpected product version: $($app.VersionInfo.ProductVersion)"
+          }
+          "CPX_RELEASE_DIR=$package" >> $env:GITHUB_ENV
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "Host: $($os.Caption), build $($os.BuildNumber), Actions architecture ${{ runner.arch }}"
+          Write-Host "Verified SHA-256: $actual; app version: $($app.VersionInfo.ProductVersion)"
+
+      - name: Check AMD64 binaries, bundled runtime and lossless WAV decode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = Join-Path $env:CPX_RELEASE_DIR 'runtime/python.exe'
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import wave
+
+          import relay
+
+          root = Path(os.environ["CPX_RELEASE_DIR"])
+          assert sys.version_info[:3] == (3, 14, 10), sys.version
+          assert all(relay.load_engines()), "The bundled RAAT/UPnP modules failed to load"
+          binaries = [p for p in root.rglob("*") if p.suffix.lower() in {".exe", ".dll", ".pyd"}]
+          assert len(binaries) == 36, len(binaries)
+          for path in binaries:
+              with path.open("rb") as stream:
+                  assert stream.read(2) == b"MZ", path
+                  stream.seek(0x3C)
+                  stream.seek(struct.unpack("<I", stream.read(4))[0])
+                  assert stream.read(6) == b"PE\0\0\x64\x86", path
+
+          ffmpeg = root / "network/bin/ffmpeg.exe"
+          ffprobe = root / "network/bin/ffprobe.exe"
+          expected = [(44100, 2), (44100, 2), (48000, 3), (96000, 3)]
+          sources = sorted(root.rglob("*.wav"))
+          assert len(sources) == len(expected), sources
+          with tempfile.TemporaryDirectory() as directory:
+              for source, (rate, width) in zip(sources, expected):
+                  probe = subprocess.check_output([
+                      str(ffprobe), "-v", "error", "-select_streams", "a:0",
+                      "-show_entries", "stream=sample_rate,channels,bits_per_sample",
+                      "-of", "json", str(source),
+                  ], timeout=15)
+                  info, = json.loads(probe)["streams"]
+                  assert (int(info["sample_rate"]), info["channels"], info["bits_per_sample"]) == (rate, 2, width * 8)
+                  codec = f"s{width * 8}le"
+                  raw = Path(directory) / (source.stem + ".pcm")
+                  subprocess.run([
+                      str(ffmpeg), "-nostdin", "-v", "error", "-i", str(source),
+                      "-c:a", f"pcm_{codec}", "-f", codec, str(raw),
+                  ], timeout=15, check=True)
+                  with wave.open(str(source), "rb") as wav:
+                      assert wav.getnframes() == rate, source
+                      assert raw.read_bytes() == wav.readframes(rate), source
+                  print(f"PASS {source.name}: {rate} Hz / {width * 8} bit stereo PCM is byte-identical")
+          print(f"PASS {len(binaries)} AMD64 PE files and Python {sys.version.split()[0]} with relay modules")
+          '@ | & $python -B -
+          if ($LASTEXITCODE -ne 0) { throw "Runtime smoke test exited $LASTEXITCODE" }
+
+      - name: Start the player and exercise its Win32 diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = Join-Path $env:CPX_RELEASE_DIR 'runtime/python.exe'
+          @'
+          import ctypes as ct
+          from ctypes import wintypes as wt
+          import os
+          from pathlib import Path
+          import subprocess
+          import time
+
+          user = ct.WinDLL("user32", use_last_error=True)
+
+          def api(name, result, *arguments):
+              function = getattr(user, name)
+              function.restype = result
+              function.argtypes = arguments
+              return function
+
+          find_window = api("FindWindowW", wt.HWND, wt.LPCWSTR, wt.LPCWSTR)
+          window_visible = api("IsWindowVisible", wt.BOOL, wt.HWND)
+          window_pid = api("GetWindowThreadProcessId", wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
+          get_child = api("GetDlgItem", wt.HWND, wt.HWND, ct.c_int)
+          send = api("SendMessageTimeoutW", ct.c_ssize_t, wt.HWND, wt.UINT, ct.c_size_t,
+                     ct.c_ssize_t, wt.UINT, wt.UINT, ct.POINTER(ct.c_size_t))
+
+          def message(window, code, wparam=0, lparam=0):
+              result = ct.c_size_t()
+              if not send(window, code, wparam, lparam, 2, 4000, ct.byref(result)):
+                  raise RuntimeError(f"Win32 message {code:#x} failed: {ct.get_last_error()}")
+              return result.value
+
+          def wait_for_window(class_name, process):
+              deadline = time.monotonic() + 25
+              while time.monotonic() < deadline:
+                  if process.poll() is not None:
+                      raise RuntimeError(f"Player exited early: {process.returncode}")
+                  window = find_window(class_name, None)
+                  if window and window_visible(window):
+                      pid = wt.DWORD()
+                      window_pid(window, ct.byref(pid))
+                      if pid.value == process.pid:
+                          return window
+                  time.sleep(0.2)
+              raise RuntimeError(f"Player did not show window {class_name}")
+
+          app = Path(os.environ["CPX_RELEASE_DIR"]) / "CPX2 Music Core.exe"
+          process = subprocess.Popen([str(app)], cwd=app.parent)
+          try:
+              main = wait_for_window("CPXMusicCore.Player", process)
+              message(main, 0)
+              print("PASS visible native Win32 player window and responsive message loop")
+              message(main, 0x0111, 118)  # WM_COMMAND: open playback diagnostics
+              diagnostics = wait_for_window("CPXMusicCore.PlaybackDiagnostics", process)
+              message(diagnostics, 0x0111, 120)  # Mark an anomaly without playing audio.
+              log = get_child(diagnostics, 119)
+              assert log, "Diagnostic log edit control not found"
+              text = ct.create_unicode_buffer(4096)
+              assert message(log, 0x000D, len(text), ct.addressof(text)) > 0
+              assert "\u8bd5\u542c\u6807\u8bb0" in text.value, repr(text.value)
+              message(diagnostics, 0x0010)
+              message(main, 0)
+              print("PASS opened diagnostics, added a test marker and closed diagnostics independently")
+              message(main, 0x0010)
+              assert process.wait(timeout=10) == 0, process.returncode
+              print("PASS clean player exit")
+          finally:
+              if process.poll() is None:
+                  process.terminate()
+                  process.wait(timeout=10)
+          '@ | & $python -B -
+          if ($LASTEXITCODE -ne 0) { throw "Player smoke test exited $LASTEXITCODE" }
